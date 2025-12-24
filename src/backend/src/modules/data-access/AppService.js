@@ -2,6 +2,9 @@ import BaseService from '../../services/BaseService.js';
 import { DB_READ } from '../../services/database/consts.js';
 import { Context } from '../../util/context.js';
 import AppRepository from './AppRepository.js';
+import { as_bool } from './lib/coercion.js';
+import { user_to_client } from './lib/filter.js';
+import { extract_from_prefix } from './lib/sqlutil.js';
 
 /**
  * AppService contains an instance using the repository pattern
@@ -42,7 +45,23 @@ export default class AppService extends BaseService {
 
         const userCanEditOnly = Array.prototype.includes.call(predicate, 'user-can-edit');
 
-        const stmt = `SELECT * FROM apps ${userCanEditOnly ? 'WHERE owner_user_id=?' : ''} LIMIT 5000`;
+        const sql_associatedFiletypes = this.db.case({
+            mysql: 'COALESCE(JSON_ARRAYAGG(afa.type), JSON_ARRAY())',
+            sqlite: "COALESCE(json_group_array(afa.type), json('[]'))",
+        });
+
+        const stmt = 'SELECT apps.*, ' +
+            'owner_user.username AS owner_user_username, ' +
+            'owner_user.uuid AS owner_user_uuid, ' +
+            'app_owner.uid AS app_owner_uid, ' +
+            `${sql_associatedFiletypes} AS filetypes ` +
+            'FROM apps ' +
+            'LEFT JOIN user owner_user ON apps.owner_user_id = owner_user.id ' +
+            'LEFT JOIN apps app_owner ON apps.app_owner = app_owner.id ' +
+            'LEFT JOIN app_filetype_association afa ON apps.id = afa.app_id ' +
+            `${userCanEditOnly ? 'WHERE apps.owner_user_id=?' : ''} ` +
+            'GROUP BY apps.id ' +
+            'LIMIT 5000';
         const values = userCanEditOnly ? [Context.get('user').id] : [];
         const rows = await db.read(stmt, values);
 
@@ -50,21 +69,23 @@ export default class AppService extends BaseService {
         for ( const row of rows ) {
             const app = {};
 
+            app.raw = row;
+
             // FROM ROW
-            app.approved_for_incentive_program = row.approved_for_incentive_program;
-            app.approved_for_listing = row.approved_for_listing;
-            app.approved_for_opening_items = row.approved_for_opening_items;
-            app.background = row.background;
+            app.approved_for_incentive_program = as_bool(row.approved_for_incentive_program);
+            app.approved_for_listing = as_bool(row.approved_for_listing);
+            app.approved_for_opening_items = as_bool(row.approved_for_opening_items);
+            app.background = as_bool(row.background);
             app.created_at = row.created_at;
             app.created_from_origin = row.created_from_origin;
             app.description = row.description;
-            app.godmode = row.godmode;
+            app.godmode = as_bool(row.godmode);
             app.icon = row.icon;
             app.index_url = row.index_url;
-            app.maximize_on_start = row.maximize_on_start;
+            app.maximize_on_start = as_bool(row.maximize_on_start);
             app.metadata = row.metadata;
             app.name = row.name;
-            app.protected = row.protected;
+            app.protected = as_bool(row.protected);
             app.stats = row.stats;
             app.title = row.title;
             app.uid = row.uid;
@@ -73,6 +94,33 @@ export default class AppService extends BaseService {
             // app.app_owner;
             // app.filetype_associations = row.filetype_associations;
             // app.owner = row.owner;
+
+            app.app_owner = {
+                uid: row.app_owner_uid,
+            };
+
+            {
+                const owner_user = extract_from_prefix(row, 'owner_user_');
+                app.owner_user = user_to_client(owner_user);
+            }
+
+            if ( typeof row.filetypes === 'string' ) {
+                try {
+                    const filetypesAsJSON = JSON.parse(row.filetypes);
+                    for ( let i = 0 ; i < filetypesAsJSON.length ; i++ ) {
+                        if ( filetypesAsJSON[i] === null ) continue;
+                        if ( typeof filetypesAsJSON[i] !== 'string' ) {
+                            throw new Error(`expected filetypesAsJSON[${i}] to be a string, got: ${filetypesAsJSON[i]}`);
+                        }
+                        if ( String.prototype.startsWith.call(filetypesAsJSON[i], '.') ) {
+                            filetypesAsJSON[i] = filetypesAsJSON[i].slice(1);
+                        }
+                    }
+                    app.filetype_associations = filetypesAsJSON;
+                } catch (e) {
+                    throw new Error(`failed to get app filetype associations: ${e.message}`, { cause: e });
+                }
+            }
 
             // REFINED BY OTHER DATA
             // app.icon;
